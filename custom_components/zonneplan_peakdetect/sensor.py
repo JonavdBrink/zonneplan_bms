@@ -5,12 +5,15 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
+from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, UnitOfEnergy
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import EnergyConverter
 
 from .const import (
     ACTION_SAVE,
@@ -33,6 +36,10 @@ from .const import (
     CONF_SOLAR_BONUS_PERCENT,
     CONF_SOLAR_BONUS_FIXED_C_KWH,
     CONF_SOLAR_BONUS_IN_ARBITRAGE,
+    CONF_ZONNEPLAN_BATTERY,
+    CONF_YEARLY_EXPORT_ENTITY,
+    DEFAULT_ZONNEPLAN_BATTERY,
+    SOLAR_BONUS_YEARLY_LIMIT_KWH,
     CONF_CHARGE_QUANTILE,
     CONF_DISCHARGE_QUANTILE,
     DEFAULT_ALGORITHM,
@@ -50,6 +57,7 @@ from .const import (
     DOMAIN,
     LOGGER,
 )
+from .pricing import sell_to_own_use, slot_prices
 from .strategies import get_arbitrage_strategy
 
 SENSOR_DESCRIPTION = SensorEntityDescription(
@@ -120,6 +128,8 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: Any, async_add_en
             save_quarters,
             SENSOR_DESCRIPTION,
             greedy_charge=config.get(CONF_GREEDY_CHARGE, DEFAULT_GREEDY_CHARGE),
+            zonneplan_battery=config.get(CONF_ZONNEPLAN_BATTERY, DEFAULT_ZONNEPLAN_BATTERY),
+            yearly_export_entity_id=config.get(CONF_YEARLY_EXPORT_ENTITY),
         )
     ], True)
 
@@ -137,6 +147,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
     """Representation of the Battery Optimizer Sensor."""
 
     _attr_has_entity_name = True
+    _warned_unknown_export_price = False
 
     def __init__(
         self,
@@ -157,6 +168,8 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         save_quarters: int = DEFAULT_SAVE_QUARTERS,
         description: SensorEntityDescription = SENSOR_DESCRIPTION,
         greedy_charge: bool = DEFAULT_GREEDY_CHARGE,
+        zonneplan_battery: bool = DEFAULT_ZONNEPLAN_BATTERY,
+        yearly_export_entity_id: str | None = None,
     ) -> None:
         """Initialize the sensor."""
         self.entity_description = description
@@ -166,6 +179,8 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         self._charge_quarters = charge_quarters
         self._discharge_quarters = discharge_quarters
         self._greedy_charge = greedy_charge
+        self._zonneplan_battery = zonneplan_battery
+        self._yearly_export_entity_id = yearly_export_entity_id
         self._consume_quarters = consume_quarters
         self._save_quarters = save_quarters
         self._price_delta_percent = price_delta_percent
@@ -194,6 +209,8 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             "solar_bonus_percent": self._solar_bonus_percent,
             "solar_bonus_fixed_c_kwh": solar_bonus_fixed_c_kwh,
             "solar_bonus_in_arbitrage": self._solar_bonus_in_arbitrage,
+            "zonneplan_battery": self._zonneplan_battery,
+            "solar_bonus_limit_reached": False,
             "charge_multiplier_quantile": self._charge_multiplier_quantile,
             "discharge_multiplier_quantile": self._discharge_multiplier_quantile,
             "current_price_multiplier": 1.0,
@@ -264,6 +281,23 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                 return True
         return False
 
+    def _solar_bonus_limit_reached(self) -> bool:
+        """Whether this calendar year's export has used up Zonneplan's bonus limit."""
+        if not self._yearly_export_entity_id:
+            return False
+        state = self.hass.states.get(self._yearly_export_entity_id)
+        if state is None:
+            return False
+        try:
+            exported = EnergyConverter.convert(
+                float(state.state),
+                state.attributes.get(ATTR_UNIT_OF_MEASUREMENT, UnitOfEnergy.KILO_WATT_HOUR),
+                UnitOfEnergy.KILO_WATT_HOUR,
+            )
+        except (ValueError, HomeAssistantError):  # unavailable, or not an energy sensor
+            return False
+        return exported >= SOLAR_BONUS_YEARLY_LIMIT_KWH
+
     def _get_quantile_value(self, multipliers: list[float], pct: float) -> float | None:
         """Safely calculate and return the price multiplier threshold value for a given percentile (0-100)."""
         if not multipliers:
@@ -296,6 +330,8 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             if parsed_dt is not None
         ]
         solar_bonus_windows = self._get_solar_bonus_windows(forecast_datetimes)
+        bonus_limit_reached = self._solar_bonus_limit_reached()
+        self._attr_extra_state_attributes['solar_bonus_limit_reached'] = bonus_limit_reached
         for idx, item in enumerate(forecast_data):
             # Backwards-compatible format extraction (supporting both old and new schema)
             raw_dt = item.get('start_date')
@@ -321,61 +357,35 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                 LOGGER.warning("Incomplete forecast data (missing price) at index %d: %s", idx, item)
                 continue
 
-            ex_tax_price = None
-            price_tax_excluded = item.get('price_tax_excluded')
-            if isinstance(price_tax_excluded, dict):
-                ex_tax_raw = price_tax_excluded.get('amount')
-                if ex_tax_raw is not None:
-                    ex_tax_price = self._convert_price(ex_tax_raw)
-            elif price_tax_excluded is not None:
-                ex_tax_price = float(price_tax_excluded)
-            elif 'price_tax_excluded_eur_kwh' in item:
-                ex_tax_price = float(item['price_tax_excluded_eur_kwh'])
-                
             dt = _parse_datetime(raw_dt)
-            is_passed = dt < now if dt else False
-            
-            # Base price for solar bonus calculation: use pre-tax price if available, else tax-included price
-            base_ex_tax = ex_tax_price if ex_tax_price is not None else price
-
-            solar_bonus_applied = bool(
-                dt
-                and (
-                    self._solar_bonus_percent > 0
-                    or self._solar_bonus_fixed_eur_kwh > 0
-                )
-                and self._solar_bonus_applies(dt, solar_bonus_windows)
-                and (base_ex_tax + self._solar_bonus_fixed_eur_kwh > 0)
+            local_dt = dt_util.as_local(dt) if dt else None
+            # The limit starts again every calendar year
+            bonus_available = not (
+                bonus_limit_reached and local_dt is not None and local_dt.year == now.year
             )
-
-            bonus_amount = 0.0
-            if solar_bonus_applied:
-                # Zonneplan formula: Total feed-in payout = (P_ex_tax + fixed_markup) * (1 + bonus_percent / 100)
-                # The bonus added on top of base market price is:
-                # (P_ex_tax + fixed_markup) * (1 + bonus_percent / 100) - P_ex_tax
-                bonus_amount = round(
-                    (base_ex_tax + self._solar_bonus_fixed_eur_kwh) * (1.0 + self._solar_bonus_percent / 100.0) - base_ex_tax,
-                    7
+            prices = slot_prices(
+                item,
+                price,
+                local_dt,
+                bool(dt and self._solar_bonus_applies(dt, solar_bonus_windows)),
+                self._solar_bonus_percent,
+                self._solar_bonus_fixed_eur_kwh,
+                self._solar_bonus_in_arbitrage,
+                plan_own_use=self._greedy_charge,
+                zonneplan_battery=self._zonneplan_battery,
+                bonus_available=bonus_available,
+            )
+            if not prices['export_price_known'] and not self._warned_unknown_export_price:
+                self._warned_unknown_export_price = True
+                LOGGER.warning(
+                    "%s has no return price or tax-excluded price, so the export price from 1 January 2027 "
+                    "is unknown and counted as 0; no Sell is planned for those slots",
+                    self._forecast_entity_id,
                 )
-
-            effective_price = price
-            if solar_bonus_applied and self._solar_bonus_in_arbitrage:
-                effective_price = price + bonus_amount
-
-            actual_effective_price = price + bonus_amount if solar_bonus_applied else price
 
             prepared_data.append({
                 'datetime': raw_dt,
-                'price_eur_kwh': price,
-                'price_tax_excluded': ex_tax_price,
-                'price_bonus_eur_kwh': bonus_amount,
-                'buy_price_eur_kwh': price,
-                'sell_price_eur_kwh': effective_price,
-                'forecast_price_eur_kwh': price,
-                'solar_bonus_applied': solar_bonus_applied,
-                'solar_bonus_multiplier': round(
-                    actual_effective_price / price, 4
-                ) if price != 0 else 1.0,
+                **prices,
                 'price_multiplier': 1.0,
                 'action': ACTION_STOP,
                 'interval_id': -1,
@@ -427,9 +437,9 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                         buy_price = item.get('buy_price_eur_kwh', item['price_eur_kwh'])
                         if iid not in valleys or buy_price < valleys[iid]['price']:
                             valleys[iid] = {'idx': idx, 'price': buy_price}
-                        sell_price = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
-                        if iid not in peaks or sell_price > peaks[iid]['price']:
-                            peaks[iid] = {'idx': idx, 'price': sell_price}
+                        stored_value = item['stored_value_eur_kwh']
+                        if iid not in peaks or stored_value > peaks[iid]['price']:
+                            peaks[iid] = {'idx': idx, 'price': stored_value}
             
             # Sort waves to ensure correct chronological sequence
             active_wave_ids = sorted(valleys.keys())
@@ -438,7 +448,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                 # Fallback to absolute minimum of the entire forecast if no active waves are found
                 global_min = min(item.get('buy_price_eur_kwh', item['price_eur_kwh']) for item in schedule)
                 for item in schedule:
-                    p = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
+                    p = item['stored_value_eur_kwh']
                     item['price_multiplier'] = round(p / global_min, 2) if global_min > 0 else round(1.0 + p / abs(global_min), 2) if global_min != 0 else 1.0
                     item['interval_id'] = -1
             else:
@@ -518,13 +528,16 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                         # Compute multiplier
                         item['price_multiplier'] = round(p / divisor, 2) if divisor > 0 else round(1.0 + p / abs(divisor), 2) if divisor != 0 else 1.0
 
+        # Without net metering, export rarely pays: keep Sell only where it does
+        own_use_count = sell_to_own_use(schedule, rte_factor, self._min_profit_eur_kwh)
+
         # Apply Charge/Discharge logic based on multiplier quantiles with economic guardrails
         if n > 0:
             multipliers = [item.get('price_multiplier', 1.0) for item in schedule]
             charge_threshold = self._get_quantile_value(multipliers, self._charge_multiplier_quantile)
             discharge_threshold = self._get_quantile_value(multipliers, self._discharge_multiplier_quantile)
             global_min = min(item.get('buy_price_eur_kwh', item['price_eur_kwh']) for item in schedule)
-            global_max = max(item.get('sell_price_eur_kwh', item['price_eur_kwh']) for item in schedule)
+            global_max = max(item['stored_value_eur_kwh'] for item in schedule)
 
             # 1. Identify Save slots (solar saving into battery)
             save_candidates = []
@@ -537,7 +550,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
                     mult = item.get('price_multiplier', 1.0)
                     iid = item.get('interval_id', -1)
                     peak_price = peaks[iid]['price'] if (iid >= 0 and iid in peaks) else global_max
-                    sell_p = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
+                    sell_p = item['planned_export_price_eur_kwh']
 
                     can_save = (
                         sun_above_horizon
@@ -552,7 +565,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             if self._save_quarters > 0 and len(save_candidates) > self._save_quarters:
                 save_candidates.sort(
                     key=lambda i: (
-                        schedule[i].get('sell_price_eur_kwh', schedule[i]['price_eur_kwh']),
+                        schedule[i]['planned_export_price_eur_kwh'],
                         schedule[i].get('price_multiplier', 1.0)
                     )
                 )
@@ -589,7 +602,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             )
 
             # Capacity-aware allocation: discharge during top-impact hours
-            max_consume_quarters = self._consume_quarters if self._consume_quarters > 0 else len(consume_candidates)
+            max_consume_quarters = max(0, self._consume_quarters - own_use_count) if self._consume_quarters > 0 else len(consume_candidates)
             for idx in consume_candidates[:max_consume_quarters]:
                 schedule[idx]['action'] = ACTION_CONSUME
 
@@ -600,11 +613,11 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         # Format output keys for Home Assistant attributes
         formatted_schedule = []
         for item in schedule:
-            bonus_amount = item.get('price_bonus_eur_kwh', 0.0) if item.get('solar_bonus_applied') else 0.0
             formatted_schedule.append({
                 'datetime': item['datetime'],
                 'price_eur_kwh': item['price_eur_kwh'],
-                'price_bonus_eur_kwh': bonus_amount,
+                'sell_price_eur_kwh': round(item['export_price_eur_kwh'], 7),
+                'price_bonus_eur_kwh': item['price_bonus_eur_kwh'],
                 'price_multiplier': item['price_multiplier'],
                 'action': item['action'],
                 'interval_id': item['interval_id'],

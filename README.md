@@ -74,18 +74,44 @@ During the integrations setup flow (or via **Configure**), you can customize the
 | **Minimum Profit** | `min_profit_c_kwh` | `6` | The minimum price difference (in cents per kWh) required between charge and discharge intervals to trigger an action. |
 | **Charge Quarters** | `charge_quarters` | `8` | Maximum charging duration (in 15-minute quarters) allowed per price wave/interval (e.g., `8` quarters = 2 hours). |
 | **Discharge Quarters** | `discharge_quarters` | `8` | Maximum discharging duration (in 15-minute quarters) allowed per price wave/interval (e.g., `8` quarters = 2 hours). |
-| **Greedy Charge** | `greedy_charge` | `false` | For WHSS and MPES, allow up to the configured charge quarters even when fewer profitable discharge quarters are scheduled. Sell slots remain capped by both the discharge quota and available charge slots. HSWAS already uses independent quotas and is unchanged. |
+| **Greedy Charge** | `greedy_charge` | `false` | For WHSS and MPES, allow up to the configured charge quarters even when fewer profitable discharge quarters are scheduled. Sell slots remain capped by both the discharge quota and available charge slots. HSWAS already uses independent quotas. From 2027 this option also plans charging that only pays through own use, with every algorithm (see below). |
 | **Price Delta %** | `price_delta_percent` | `20` | Percentage threshold used for calculating price multipliers in attributes. This value acts as a technical guard band between your charge and discharge quantiles. |
 | **Solar Bonus %** | `solar_bonus_percent` | `10` | Sell-price bonus applied between sunrise and sunset. Set to `0` to disable it. |
 | **Fixed Solar Bonus** | `solar_bonus_fixed_c_kwh` | `2` | Fixed solar bonus added in cents/kWh around sunrise and sunset. Set to `0` to disable it. |
+| **Zonneplan Home Battery** | `zonneplan_battery` | `false` | Your battery is Zonneplan's own: export from it gets no solar bonus. |
+| **Yearly Export Sensor** | `yearly_export_entity` | – | Optional energy sensor with this calendar year's export, for the 7,500 kWh bonus limit. |
 | **Charge Quantile** | `charge_multiplier_quantile` | `50.0` | Percentile (0 to 100) of the price multiplier below which solar energy is saved to the battery (`Charge` action) during daytime. |
 | **Discharge Quantile** | `discharge_multiplier_quantile` | `75.0` | Percentile (0 to 100) of the price multiplier above which the battery is discharged for own consumption (`Discharge` action). Must be strictly higher than the Charge Quantile plus the Price Delta %. |
 
 *Note: If you are upgrading from an older version, your existing `charge_hours` and `discharge_hours` settings are automatically converted to quarters (`hours * 4`) for seamless backwards compatibility.*
 
-With **Greedy charge** enabled, `charge_quarters: 8` and `discharge_quarters: 4` can schedule 8 `Buy` quarters and 4 `Sell` quarters per wave instead of 4 and 4. The surplus energy can be used for household consumption; this option does not change the existing self-consumption controls or model battery capacity or household demand. Available slots, chronological boundaries, efficiency and minimum-profit conditions still apply, and a profitable discharge opportunity is still required. The option is off by default, including for existing installations.
+With **Greedy charge** enabled, `charge_quarters: 8` and `discharge_quarters: 4` can schedule 8 `Buy` quarters and 4 `Sell` quarters per wave instead of 4 and 4. The surplus energy can be used for household consumption; this option does not change the existing self-consumption controls or model battery capacity or household demand. Available slots, chronological boundaries, efficiency and minimum-profit conditions still apply, and a profitable discharge opportunity is still required (from 2027, own use counts as one). The option is off by default, including for existing installations.
 
-The default solar bonus is calculated as `(market price + 2 cents/kWh) * 1.10`, and applies only to the sell price between astronomical sunrise and sunset. The buy price remains the market price. The original forecast price is retained as `forecast_price_eur_kwh`; `buy_price_eur_kwh` is the price used for charging and `sell_price_eur_kwh` is the price used for discharging. The schedule also exposes `solar_bonus_applied` and `solar_bonus_multiplier` for each slot.
+### Buy and sell prices, before and after 1 January 2027
+
+Dutch net metering (*salderen*) ends on 1 January 2027. The integration switches per forecast slot, on the slot's own date, so a forecast that spans New Year is planned correctly. Nothing needs to be configured.
+
+| | Through 31 December 2026 | From 1 January 2027 |
+| :--- | :--- | :--- |
+| **Buy price** | All-in price | All-in price |
+| **Sell price** | All-in price | Bare market price (EPEX), without VAT, energy tax and purchase fee |
+| **Sell price in daylight** | All-in price plus the solar bonus, worked out on the tax-excluded price | `(EPEX + 1.65 cents) * 1.10`, without the 10% if `EPEX + 1.65 cents` is negative (1.65 cents is the 2 cents without VAT) |
+| **A stored kWh is worth** | The sell price | The buy price it saves at home, or the sell price if higher. `Save` compares this with the sell price given up |
+
+From 2027 the sell price comes from the first of these that the forecast has:
+
+1. `return_price` and `return_price_base` (with and without the solar bonus), which the quarter-hourly sensor of Zonneplan ONE 2026.12.1 and later provides. The bonus settings then only turn the bonus on or off: set both to `0` to leave it out.
+2. The tax-excluded price, using the formulas above with `EPEX = (price_tax_excluded - 0.02) / 1.21` and your bonus settings. The older hourly sensor's `electricity_price_excl_tax` works too.
+3. Neither: the sell price is unknown and counts as `0`, so no `Sell` is planned; the log shows a warning.
+
+Until 2030 the sell price is at least 50% of `EPEX + 1.65 cents`, the statutory minimum, unless EPEX is negative.
+
+**What this means for the schedule:** selling grid energy back rarely covers the taxes paid on it, so `Sell`, and the `Buy` slots that depend on it, become rare from 2027. Charging cheaply for your own use can still pay. Enable **Greedy charge** to plan that: from 2027, with every algorithm, discharging then counts at the buy price it saves. Slots where only own use pays become `Consume`; slots where export itself earns the minimum profit stay `Sell`. Household demand is not modelled, so set `charge_quarters` to what your home uses during the expensive hours.
+
+Zonneplan limits the solar bonus in two ways, each with its own setting:
+
+- **7,500 kWh per calendar year**: pick a sensor with this year's export in **Yearly export sensor**, for example a Home Assistant utility meter on your export reading with a yearly cycle. Once it reaches 7,500 kWh, slots in that year get no bonus. Without a sensor the bonus has no limit.
+- **No bonus on export from Zonneplan's own home battery**: turn on **Zonneplan home battery**. Discharging to the grid then counts without the bonus, while solar export still counts with it.
 
 ---
 
@@ -112,8 +138,8 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
     {
       "datetime": "2026-07-25T14:00:00+02:00",
       "price_eur_kwh": 0.28,
-      "buy_price_eur_kwh": 0.28,
       "sell_price_eur_kwh": 0.33,
+      "price_bonus_eur_kwh": 0.05,
       "price_multiplier": 1.15,
       "action": "Stop",
       "interval_id": 0
@@ -121,6 +147,8 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
     {
       "datetime": "2026-07-25T14:15:00+02:00",
       "price_eur_kwh": 0.18,
+      "sell_price_eur_kwh": 0.22,
+      "price_bonus_eur_kwh": 0.04,
       "price_multiplier": 0.74,
       "action": "Buy",
       "interval_id": 0
@@ -130,9 +158,9 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
 
   Each item in the `schedule` list contains:
   - **`datetime`**: The date and time of the forecast slot.
-  - **`price_eur_kwh`**: The raw market price of electricity (€/kWh).
-  - **`buy_price_eur_kwh`**: The price used for charging (€/kWh) - this is always the raw market price.
-  - **`sell_price_eur_kwh`**: The price used for discharging (€/kWh) - this is the raw market price, optionally including the solar bonus (Zonnebonus) during active daylight hours if enabled.
+  - **`price_eur_kwh`**: The all-in price for buying electricity (€/kWh).
+  - **`sell_price_eur_kwh`**: What exporting pays in this slot (€/kWh), including the solar bonus.
+  - **`price_bonus_eur_kwh`**: The solar bonus included in the sell price (€/kWh), `0` outside daylight.
   - **`price_multiplier`**: Calculated price multiplier value relative to the interval's minimum.
   - **`action`**: The recommended battery action (`Buy`, `Sell`, `Charge`, `Discharge`, or `Stop`).
   - **`interval_id`**: The ID of the assigned chronological interval/cycle (`-1` for unassigned / gaps).
@@ -150,6 +178,8 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
        - start_date: "2026-07-25T14:00:00+02:00"
          price_tax_included:
            amount: 2800000  # Raw integer in deci-micro-euro (€0.28/kWh)
+         price_tax_excluded:
+           amount: 1691600  # Used for the sell price from 2027
        - start_date: "2026-07-25T14:15:00+02:00"
          price_tax_included:
            amount: 1800000  # Automatically detects 15-minute spacing!

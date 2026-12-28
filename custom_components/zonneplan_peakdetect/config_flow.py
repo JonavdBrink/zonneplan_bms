@@ -7,6 +7,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import selector
 import homeassistant.helpers.config_validation as cv
 
 from .const import (
@@ -41,6 +42,9 @@ from .const import (
     DEFAULT_SOLAR_BONUS_PERCENT,
     DEFAULT_SOLAR_BONUS_FIXED_C_KWH,
     DEFAULT_SOLAR_BONUS_IN_ARBITRAGE,
+    CONF_ZONNEPLAN_BATTERY,
+    CONF_YEARLY_EXPORT_ENTITY,
+    DEFAULT_ZONNEPLAN_BATTERY,
     CONF_CHARGE_QUANTILE,
     CONF_DISCHARGE_QUANTILE,
     DEFAULT_CHARGE_QUANTILE,
@@ -139,6 +143,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 CONF_SOLAR_BONUS_IN_ARBITRAGE,
                 default=user_input.get(CONF_SOLAR_BONUS_IN_ARBITRAGE, DEFAULT_SOLAR_BONUS_IN_ARBITRAGE)
             ): bool,
+            vol.Required(
+                CONF_ZONNEPLAN_BATTERY,
+                default=user_input.get(CONF_ZONNEPLAN_BATTERY, DEFAULT_ZONNEPLAN_BATTERY)
+            ): bool,
+            # A suggested value instead of a default, so the field can be cleared
+            vol.Optional(
+                CONF_YEARLY_EXPORT_ENTITY,
+                description={"suggested_value": user_input.get(CONF_YEARLY_EXPORT_ENTITY)}
+            ): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="sensor", device_class="energy")
+            ),
         })
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
