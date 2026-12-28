@@ -37,6 +37,7 @@ The integration uses a custom segmentation algorithm in `sensor.py`:
 
 ## Key Files
 - `sensor.py`: Contains the main optimization logic and entity state management.
+- `pricing.py`: Buy and sell price per slot, including the end of Dutch net metering on 1 January 2027. Shared by `sensor.py` and `dry_run.py`.
 - `config_flow.py`: Handles user setup and parameter input.
 - `const.py`: Defines DOMAIN and configuration keys.
 

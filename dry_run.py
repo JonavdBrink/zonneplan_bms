@@ -17,6 +17,8 @@ from custom_components.zonneplan_peakdetect.const import (
     ACTION_STOP,
 )
 
+from custom_components.zonneplan_peakdetect.pricing import sell_to_own_use, slot_prices
+
 # Minimal raw datetime parsing
 def _parse_datetime(val):
     if isinstance(val, datetime):
@@ -102,6 +104,7 @@ def calculate_action_schedule(
     consume_quarters=8,
     save_quarters=0,
     greedy_charge=False,
+    zonneplan_battery=False,
 ):
     """Polymorphically runs the chosen BESS Arbitrage strategy and post-processes multipliers."""
     if not forecast_data:
@@ -144,55 +147,22 @@ def calculate_action_schedule(
         else:
             continue
 
-        ex_tax_price = None
-        price_tax_excluded = item.get('price_tax_excluded')
-        if isinstance(price_tax_excluded, dict):
-            ex_tax_raw = price_tax_excluded.get('amount')
-            if ex_tax_raw is not None:
-                ex_tax_price = ex_tax_raw / 10_000_000.0
-        elif price_tax_excluded is not None:
-            ex_tax_price = float(price_tax_excluded)
-        elif 'price_tax_excluded_eur_kwh' in item:
-            ex_tax_price = float(item['price_tax_excluded_eur_kwh'])
-            
         dt = _parse_datetime(raw_dt)
-        base_ex_tax = ex_tax_price if ex_tax_price is not None else price
-
-        solar_bonus_applied = bool(
-            dt
-            and (
-                solar_bonus_percent > 0
-                or solar_bonus_fixed_eur_kwh > 0
-            )
-            and _solar_bonus_applies(dt, solar_bonus_windows)
-            and (base_ex_tax + solar_bonus_fixed_eur_kwh > 0)
+        prices = slot_prices(
+            item,
+            price,
+            raw_dt,  # keeps the UTC offset that _parse_datetime drops
+            bool(dt and _solar_bonus_applies(dt, solar_bonus_windows)),
+            solar_bonus_percent,
+            solar_bonus_fixed_eur_kwh,
+            solar_bonus_in_arbitrage,
+            plan_own_use=greedy_charge,
+            zonneplan_battery=zonneplan_battery,
         )
-
-        bonus_amount = 0.0
-        if solar_bonus_applied:
-            bonus_amount = round(
-                (base_ex_tax + solar_bonus_fixed_eur_kwh) * (1.0 + solar_bonus_percent / 100.0) - base_ex_tax,
-                7
-            )
-
-        effective_price = price
-        if solar_bonus_applied and solar_bonus_in_arbitrage:
-            effective_price = price + bonus_amount
-
-        actual_effective_price = price + bonus_amount if solar_bonus_applied else price
 
         prepared_data.append({
             'datetime': raw_dt,
-            'price_eur_kwh': price,
-            'price_tax_excluded': ex_tax_price,
-            'price_bonus_eur_kwh': bonus_amount,
-            'buy_price_eur_kwh': price,
-            'sell_price_eur_kwh': effective_price,
-            'forecast_price_eur_kwh': price,
-            'solar_bonus_applied': solar_bonus_applied,
-            'solar_bonus_multiplier': round(
-                actual_effective_price / price, 4
-            ) if price != 0 else 1.0,
+            **prices,
             'price_multiplier': 1.0,
             'action': ACTION_STOP,
             'interval_id': -1,
@@ -227,9 +197,9 @@ def calculate_action_schedule(
                     buy_price = item.get('buy_price_eur_kwh', item['price_eur_kwh'])
                     if iid not in valleys or buy_price < valleys[iid]['price']:
                         valleys[iid] = {'idx': idx, 'price': buy_price}
-                    sell_price = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
-                    if iid not in peaks or sell_price > peaks[iid]['price']:
-                        peaks[iid] = {'idx': idx, 'price': sell_price}
+                    stored_value = item['stored_value_eur_kwh']
+                    if iid not in peaks or stored_value > peaks[iid]['price']:
+                        peaks[iid] = {'idx': idx, 'price': stored_value}
 
         active_wave_ids = sorted(valleys.keys())
 
@@ -237,7 +207,7 @@ def calculate_action_schedule(
             # Fallback to absolute minimum
             global_min = min(item.get('buy_price_eur_kwh', item['price_eur_kwh']) for item in prepared_data)
             for item in prepared_data:
-                p = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
+                p = item['stored_value_eur_kwh']
                 item['price_multiplier'] = round(p / global_min, 2) if global_min > 0 else round(1.0 + p / abs(global_min), 2) if global_min != 0 else 1.0
                 item['interval_id'] = -1
         else:
@@ -317,6 +287,9 @@ def calculate_action_schedule(
                     # Compute multiplier
                     item['price_multiplier'] = round(p / divisor, 2) if divisor > 0 else round(1.0 + p / abs(divisor), 2) if divisor != 0 else 1.0
 
+        # Without net metering, export rarely pays: keep Sell only where it does
+        own_use_count = sell_to_own_use(prepared_data, rte_factor, min_profit_eur_kwh)
+
         # Assign price_multiplier_quantile (1, 2, 3, 4) to each interval
         multipliers = [item.get('price_multiplier', 1.0) for item in prepared_data]
         if len(multipliers) >= 2:
@@ -356,7 +329,7 @@ def calculate_action_schedule(
             charge_threshold = _get_quantile_value(multipliers, charge_multiplier_quantile)
             discharge_threshold = _get_quantile_value(multipliers, discharge_multiplier_quantile)
             global_min = min(item.get('buy_price_eur_kwh', item['price_eur_kwh']) for item in prepared_data)
-            global_max = max(item.get('sell_price_eur_kwh', item['price_eur_kwh']) for item in prepared_data)
+            global_max = max(item['stored_value_eur_kwh'] for item in prepared_data)
 
             # 1. Identify Save slots (solar saving into battery)
             save_candidates = []
@@ -369,7 +342,7 @@ def calculate_action_schedule(
                     mult = item.get('price_multiplier', 1.0)
                     iid = item.get('interval_id', -1)
                     peak_price = peaks[iid]['price'] if (iid >= 0 and iid in peaks) else global_max
-                    sell_p = item.get('sell_price_eur_kwh', item['price_eur_kwh'])
+                    sell_p = item['planned_export_price_eur_kwh']
 
                     can_save = (
                         sun_above_horizon
@@ -383,7 +356,7 @@ def calculate_action_schedule(
             if save_quarters > 0 and len(save_candidates) > save_quarters:
                 save_candidates.sort(
                     key=lambda x: (
-                        x.get('sell_price_eur_kwh', x['price_eur_kwh']),
+                        x['planned_export_price_eur_kwh'],
                         x.get('price_multiplier', 1.0)
                     )
                 )
@@ -420,7 +393,7 @@ def calculate_action_schedule(
             )
 
             # Capacity-aware allocation: discharge during top-impact hours
-            max_consume_quarters = consume_quarters if consume_quarters > 0 else len(consume_candidates)
+            max_consume_quarters = max(0, consume_quarters - own_use_count) if consume_quarters > 0 else len(consume_candidates)
             for idx in consume_candidates[:max_consume_quarters]:
                 prepared_data[idx]['action'] = ACTION_CONSUME
 
@@ -429,17 +402,11 @@ def calculate_action_schedule(
     # Format output keys
     formatted_data = []
     for item in prepared_data:
-        actual_sell_price = item['sell_price_eur_kwh']
-        if not solar_bonus_in_arbitrage and item.get('solar_bonus_applied'):
-            actual_sell_price = (
-                item['price_eur_kwh'] + solar_bonus_fixed_eur_kwh
-            ) * (1.0 + solar_bonus_percent / 100.0)
-        
-        bonus_amount = round(actual_sell_price - item['price_eur_kwh'], 7) if item.get('solar_bonus_applied') else 0.0
         formatted_item = {
             'datetime': item['datetime'],
             'price_eur_kwh': item['price_eur_kwh'],
-            'price_bonus_eur_kwh': bonus_amount,
+            'sell_price_eur_kwh': round(item['export_price_eur_kwh'], 7),
+            'price_bonus_eur_kwh': item['price_bonus_eur_kwh'],
             'price_multiplier': item['price_multiplier'],
             'action': item['action'],
             'interval_id': item['interval_id'],
@@ -670,8 +637,10 @@ def main():
     parser.add_argument("-a", "--algorithm", choices=[ALGORITHM_WHSS, ALGORITHM_HSWAS, ALGORITHM_MPES], default=ALGORITHM_WHSS, help="BESS Arbitrage algorithm strategy to run")
     parser.add_argument("-m", "--multiplier-algorithm", choices=[MULTIPLIER_CPWL, MULTIPLIER_BLOCK], default=MULTIPLIER_BLOCK, help="Multiplier baseline calculation algorithm")
     parser.add_argument("-d", "--disable-solar-bonus-in-arbitrage", dest="solar_bonus_in_arbitrage", action="store_false", help="Disable using the solar bonus advantage during arbitrage cycle planning")
-    parser.add_argument("--greedy-charge", action="store_true", help="Allow extra charging for self-consumption without increasing sell slots (WHSS/MPES)")
+    parser.add_argument("--greedy-charge", action="store_true", help="Allow extra charging for self-consumption without increasing sell slots (WHSS/MPES); from 2027 also plan charging that only pays through own use (all algorithms)")
     
+    parser.add_argument("--zonneplan-battery", action="store_true", help="Zonneplan's own home battery: no solar bonus on export from the battery")
+
     args = parser.parse_args()
 
     data = forecast_data
@@ -683,6 +652,7 @@ def main():
     solar_bonus_fixed_c_kwh = 2.0
     solar_bonus_in_arbitrage = args.solar_bonus_in_arbitrage
     greedy_charge = args.greedy_charge
+    zonneplan_battery = args.zonneplan_battery
     charge_multiplier_quantile = 50.0
     discharge_multiplier_quantile = 75.0
     algorithm_type = args.algorithm
@@ -720,6 +690,8 @@ def main():
                         discharge_quarters = attrs['discharge_quarters']
                     if 'greedy_charge' in attrs:
                         greedy_charge = attrs['greedy_charge'] or args.greedy_charge
+                    if 'zonneplan_battery' in attrs:
+                        zonneplan_battery = attrs['zonneplan_battery'] or args.zonneplan_battery
                     if 'min_profit_required_eur_kwh' in attrs:
                         min_profit = attrs['min_profit_required_eur_kwh']
                     if 'price_delta_threshold_percent' in attrs:
@@ -768,6 +740,7 @@ def main():
         discharge_multiplier_quantile=discharge_multiplier_quantile,
         solar_bonus_in_arbitrage=solar_bonus_in_arbitrage,
         greedy_charge=greedy_charge,
+        zonneplan_battery=zonneplan_battery,
     )
     
     active_intervals = len(set(item['interval_id'] for item in schedule if item.get('interval_id', -1) >= 0 and item.get('action') in (ACTION_BUY, ACTION_SELL)))
@@ -805,7 +778,7 @@ def main():
     print(f"Total Intervals Segmented: {active_intervals}")
     print(f"Configuration: strategy={algorithm_type}, multiplier={multiplier_type}, charge_quarters={charge_quarters}, discharge_quarters={discharge_quarters}, greedy_charge={greedy_charge}, min_profit={min_profit}, price_delta_percent={price_delta_percent}, solar_bonus_percent={solar_bonus_percent}, solar_bonus_fixed_c_kwh={solar_bonus_fixed_c_kwh}")
     print("-" * 110)
-    print(f"{'Datetime':<30} | {'Price (€/kWh)':<14} | {'Zonnebonus (€/kWh)':<19} | {'Multiplier':<11} | {'Action':<10} | {'Interval ID':<11}")
+    print(f"{'Datetime':<30} | {'Price (€/kWh)':<14} | {'Sell (€/kWh)':<14} | {'Zonnebonus (€/kWh)':<19} | {'Multiplier':<11} | {'Action':<10} | {'Interval ID':<11}")
     print("-" * 110)
 
     last_interval_id = None
@@ -830,7 +803,7 @@ def main():
         bonus_val = f"+{item['price_bonus_eur_kwh']:.7f}" if item.get('price_bonus_eur_kwh', 0.0) > 0.0 else "-"
 
         print(
-            f"{item['datetime']:<30} | {item['price_eur_kwh']:<14.7f} | {bonus_val:<19} | {item['price_multiplier']:<11.2f} | {action_str} | {item['interval_id']:<11}"
+            f"{item['datetime']:<30} | {item['price_eur_kwh']:<14.7f} | {item['sell_price_eur_kwh']:<14.7f} | {bonus_val:<19} | {item['price_multiplier']:<11.2f} | {action_str} | {item['interval_id']:<11}"
         )
     print("=" * 110 + "\n")
 
