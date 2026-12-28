@@ -81,7 +81,7 @@ def test_net_metering_ends_at_dutch_midnight(start, expected):
         (datetime(2026, 12, 31, 12, tzinfo=CET), False, 0.251),
         (datetime(2026, 12, 31, 12, tzinfo=CET), True, 0.251 + (0.141 + 0.02) * 1.1 - 0.141),
         (datetime(2027, 1, 1, 12, tzinfo=CET), False, 0.10),
-        (datetime(2027, 1, 1, 12, tzinfo=CET), True, 0.132),
+        (datetime(2027, 1, 1, 12, tzinfo=CET), True, (0.10 + 0.02 / 1.21) * 1.1),
     ],
 )
 def test_export_price(day, daylight, expected, old_sensor):
@@ -91,19 +91,19 @@ def test_export_price(day, daylight, expected, old_sensor):
     assert result["sell_price_eur_kwh"] == pytest.approx(expected)
 
 
-@pytest.mark.parametrize(("epex", "expected"), [(-0.01, 0.011), (-0.02, -0.02), (-0.03, -0.03)])
-def test_no_bonus_when_market_price_plus_fee_is_not_positive(epex, expected):
+@pytest.mark.parametrize(("epex", "expected"), [(-0.01, (-0.01 + 0.02 / 1.21) * 1.1), (-0.017, -0.017 + 0.02 / 1.21), (-0.03, -0.03 + 0.02 / 1.21)])
+def test_only_the_fee_is_refunded_when_market_price_plus_fee_is_negative(epex, expected):
     day = datetime(2027, 6, 1, 12, tzinfo=CET)
     result = prices(slot(day, epex), 0.10, day, daylight=True)
-    assert result["export_price_eur_kwh"] == pytest.approx(expected)
+    assert result["export_price_eur_kwh"] == pytest.approx(expected, abs=1e-6)
 
 
 def test_bonus_left_out_of_planning_is_still_reported():
     day = datetime(2027, 1, 1, 12, tzinfo=CET)
     result = prices(slot(day, 0.10), 0.251, day, daylight=True, in_arbitrage=False)
     assert result["sell_price_eur_kwh"] == pytest.approx(0.10)
-    assert result["export_price_eur_kwh"] == pytest.approx(0.132)
-    assert result["price_bonus_eur_kwh"] == pytest.approx(0.032)
+    assert result["export_price_eur_kwh"] == pytest.approx((0.10 + 0.02 / 1.21) * 1.1)
+    assert result["price_bonus_eur_kwh"] == pytest.approx((0.10 + 0.02 / 1.21) * 1.1 - 0.10, abs=1e-6)
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -216,14 +216,14 @@ async def test_live_sensor_without_tax_excluded_price_never_sells(hass, freezer,
         del item["price_tax_excluded"]
     schedule = await setup_sensor(hass, data)
     assert ACTION_SELL not in [item["action"] for item in schedule]
-    assert caplog.text.count("has no tax-excluded price") == 1
+    assert caplog.text.count("has no return price or tax-excluded price") == 1
 
 
 def test_zonneplan_battery_gets_no_bonus_but_solar_does():
     day = datetime(2027, 6, 1, 12, tzinfo=CET)
     result = slot_prices(slot(day, 0.10), 0.251, day, True, 10.0, 0.02, True, False, True)
     assert result["sell_price_eur_kwh"] == pytest.approx(0.10)
-    assert result["planned_export_price_eur_kwh"] == pytest.approx(0.132)
+    assert result["planned_export_price_eur_kwh"] == pytest.approx((0.10 + 0.02 / 1.21) * 1.1)
 
 
 @pytest.mark.parametrize(
@@ -249,7 +249,7 @@ async def test_yearly_bonus_limit(hass, freezer, state, unit, limited):
         **{CONF_YEARLY_EXPORT_ENTITY: "sensor.export"},
     )
     assert schedule[12]["price_bonus_eur_kwh"] == (0 if limited else pytest.approx(0.0361))
-    assert schedule[36]["price_bonus_eur_kwh"] == pytest.approx(0.032)
+    assert schedule[36]["price_bonus_eur_kwh"] == pytest.approx((0.10 + 0.02 / 1.21) * 1.1 - 0.10, abs=1e-6)
     attributes = hass.states.get("sensor.battery_optimizer_action").attributes
     assert attributes["solar_bonus_limit_reached"] is limited
 
@@ -268,3 +268,43 @@ async def test_bonus_settings_can_be_set_and_cleared(hass):
         assert result["reason"] == "reconfigure_successful"
         assert entry.data.get(CONF_YEARLY_EXPORT_ENTITY) == user_input.get(CONF_YEARLY_EXPORT_ENTITY)
         assert entry.data[CONF_ZONNEPLAN_BATTERY] is user_input[CONF_ZONNEPLAN_BATTERY]
+
+
+@pytest.mark.parametrize(
+    ("year", "epex", "expected"),
+    [
+        (2027, 0.01, (0.01 + 0.02 / 1.21) / 2),  # raised to the minimum
+        (2027, 0.05, 0.05),  # already above it
+        (2027, -0.001, -0.001),  # no minimum at negative prices
+        (2029, 0.01, (0.01 + 0.02 / 1.21) / 2),
+        (2030, 0.01, 0.01),
+    ],
+)
+def test_statutory_minimum(year, epex, expected):
+    day = datetime(year, 1, 10, 2, tzinfo=CET)
+    result = prices(slot(day, epex), 0.15, day)
+    assert result["export_price_eur_kwh"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("bonus", "available", "battery", "export", "sell"),
+    [
+        ((10.0, 0.02), True, False, 0.13, 0.13),
+        ((10.0, 0.02), True, True, 0.13, 0.09),
+        ((10.0, 0.02), False, False, 0.09, 0.09),  # yearly limit reached
+        ((0.0, 0.0), True, False, 0.09, 0.09),  # bonus switched off
+    ],
+)
+def test_forecast_return_prices_take_precedence(bonus, available, battery, export, sell):
+    """Also outside our own daylight window: Zonneplan ONE decides on the bonus."""
+    day = datetime(2027, 1, 10, 12, tzinfo=CET)
+    item = {**slot(day, 0.10), "return_price": 0.13, "return_price_base": 0.09}
+    result = slot_prices(item, 0.251, day, False, *bonus, True, False, battery, available)
+    assert result["export_price_eur_kwh"] == pytest.approx(export)
+    assert result["sell_price_eur_kwh"] == pytest.approx(sell)
+
+
+def test_forecast_return_prices_are_not_used_under_net_metering():
+    day = datetime(2026, 12, 31, 12, tzinfo=CET)
+    item = {**slot(day, 0.10), "return_price": 0.13, "return_price_base": 0.09}
+    assert prices(item, 0.251, day)["export_price_eur_kwh"] == 0.251

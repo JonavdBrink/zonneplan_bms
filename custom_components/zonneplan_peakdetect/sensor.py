@@ -360,24 +360,25 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             dt = _parse_datetime(raw_dt)
             local_dt = dt_util.as_local(dt) if dt else None
             # The limit starts again every calendar year
-            bonus_available = local_dt is not None and not (
-                bonus_limit_reached and local_dt.year == now.year
+            bonus_available = not (
+                bonus_limit_reached and local_dt is not None and local_dt.year == now.year
             )
             prices = slot_prices(
                 item,
                 price,
                 local_dt,
-                bonus_available and self._solar_bonus_applies(dt, solar_bonus_windows),
+                bool(dt and self._solar_bonus_applies(dt, solar_bonus_windows)),
                 self._solar_bonus_percent,
                 self._solar_bonus_fixed_eur_kwh,
                 self._solar_bonus_in_arbitrage,
                 plan_own_use=self._greedy_charge,
                 zonneplan_battery=self._zonneplan_battery,
+                bonus_available=bonus_available,
             )
             if not prices['export_price_known'] and not self._warned_unknown_export_price:
                 self._warned_unknown_export_price = True
                 LOGGER.warning(
-                    "%s has no tax-excluded price, so the export price from 1 January 2027 "
+                    "%s has no return price or tax-excluded price, so the export price from 1 January 2027 "
                     "is unknown and counted as 0; no Sell is planned for those slots",
                     self._forecast_entity_id,
                 )

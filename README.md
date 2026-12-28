@@ -95,10 +95,16 @@ Dutch net metering (*salderen*) ends on 1 January 2027. The integration switches
 | :--- | :--- | :--- |
 | **Buy price** | All-in price | All-in price |
 | **Sell price** | All-in price | Bare market price (EPEX), without VAT, energy tax and purchase fee |
-| **Sell price in daylight** | All-in price plus the solar bonus, worked out on the tax-excluded price | `(EPEX + 2 cents) * 1.10`, only if `EPEX + 2 cents` is positive |
+| **Sell price in daylight** | All-in price plus the solar bonus, worked out on the tax-excluded price | `(EPEX + 1.65 cents) * 1.10`, without the 10% if `EPEX + 1.65 cents` is negative (1.65 cents is the 2 cents without VAT) |
 | **A stored kWh is worth** | The sell price | The buy price it saves at home, or the sell price if higher. `Save` compares this with the sell price given up |
 
-EPEX is derived from the forecast's tax-excluded price: `(price_tax_excluded - 0.02) / 1.21`. The older hourly sensor's `electricity_price_excl_tax` works too. If the forecast has neither, the sell price from 2027 is unknown and counts as `0`, so no `Sell` is planned; the log shows a warning.
+From 2027 the sell price comes from the first of these that the forecast has:
+
+1. `return_price` and `return_price_base` (with and without the solar bonus), which the quarter-hourly sensor of Zonneplan ONE 2026.12.1 and later provides. The bonus settings then only turn the bonus on or off: set both to `0` to leave it out.
+2. The tax-excluded price, using the formulas above with `EPEX = (price_tax_excluded - 0.02) / 1.21` and your bonus settings. The older hourly sensor's `electricity_price_excl_tax` works too.
+3. Neither: the sell price is unknown and counts as `0`, so no `Sell` is planned; the log shows a warning.
+
+Until 2030 the sell price is at least 50% of `EPEX + 1.65 cents`, the statutory minimum, unless EPEX is negative.
 
 **What this means for the schedule:** selling grid energy back rarely covers the taxes paid on it, so `Sell`, and the `Buy` slots that depend on it, become rare from 2027. Charging cheaply for your own use can still pay. Enable **Greedy charge** to plan that: from 2027, with every algorithm, discharging then counts at the buy price it saves. Slots where only own use pays become `Consume`; slots where export itself earns the minimum profit stay `Sell`. Household demand is not modelled, so set `charge_quarters` to what your home uses during the expensive hours.
 
@@ -173,7 +179,7 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
          price_tax_included:
            amount: 2800000  # Raw integer in deci-micro-euro (€0.28/kWh)
          price_tax_excluded:
-           amount: 1691600  # Needed for the sell price from 2027
+           amount: 1691600  # Used for the sell price from 2027
        - start_date: "2026-07-25T14:15:00+02:00"
          price_tax_included:
            amount: 1800000  # Automatically detects 15-minute spacing!
