@@ -7,7 +7,7 @@ The integration calculates an optimal battery charging and discharging schedule 
 
 ## Core Entity
 - **Entity ID**: `sensor.battery_optimizer`
-- **States**: `Charge`, `Discharge`, `Stop`
+- **States**: `Buy`, `Sell`, `Save`, `Consume`, `Stop`. `Stop` is also used when the forecast is unavailable or has no slot for the current time.
 - **Attributes**:
     - `schedule`: A list of dictionaries containing `datetime`, `price_eur_kwh`, `price_multiplier`, `action`, and `interval_id`.
     - `intervals`: Number of identified arbitrage "waves" in the current forecast.
@@ -29,7 +29,7 @@ The integration uses a custom segmentation algorithm in `sensor.py`:
 - `charge_hours` / `discharge_hours`: Max hours per interval to perform the respective action.
 
 ## Common Agent Tasks
-- **Analyzing the Schedule**: When asked "When will my battery charge?", the agent should look at the `schedule` attribute for items where `action` is `Charge`.
+- **Analyzing the Schedule**: When asked "When will my battery charge?", the agent should look at the `schedule` attribute for items where `action` is `Buy` (from the grid) or `Save` (from solar).
 - **Troubleshooting**: If the sensor stays on `Stop`, check if the `min_profit` threshold is higher than the current market volatility in the `forecast_entity`.
 - **Code Maintenance**:
     - Logic updates should happen in `BatteryOptimizerSensor._calculate_action_schedule`.
@@ -38,8 +38,14 @@ The integration uses a custom segmentation algorithm in `sensor.py`:
 ## Key Files
 - `sensor.py`: Contains the main optimization logic and entity state management.
 - `pricing.py`: Buy and sell price per slot, including the end of Dutch net metering on 1 January 2027. Shared by `sensor.py` and `dry_run.py`.
+- `diagnostics.py`: The settings and current state, for bug reports.
+- `services.yaml`: Describes the `get_schedule` action, which `__init__.py` registers.
 - `config_flow.py`: Handles user setup and parameter input.
 - `const.py`: Defines DOMAIN and configuration keys.
+
+## Database Impact
+- The sensor's attributes are never recorded (`_unrecorded_attributes`), and it updates only when the forecast changes and on every quarter hour. Keep it that way; `tests/test_recorder_hygiene.py` checks it.
+- `docs/recorder.md` is the user guide for finding and cleaning up database growth.
 
 ## Dependencies
 - Requires a forecast sensor with a specific `forecast` attribute structure (list of dicts with `datetime` and `electricity_price`).

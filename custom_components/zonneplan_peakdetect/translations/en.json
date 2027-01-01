@@ -68,5 +68,11 @@
         "block": "Block-Based Partitioning"
       }
     }
+  },
+  "services": {
+    "get_schedule": {
+      "name": "Get schedule",
+      "description": "Returns the planned action and prices for every slot of the forecast."
+    }
   }
 }

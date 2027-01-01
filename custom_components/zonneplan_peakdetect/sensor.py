@@ -5,12 +5,11 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorEntityDescription
-from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, UnitOfEnergy
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.const import ATTR_UNIT_OF_MEASUREMENT, MATCH_ALL, UnitOfEnergy
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.event import async_track_state_change_event
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.event import async_track_state_change_event, async_track_time_change
 from homeassistant.helpers.sun import get_astral_event_date
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
@@ -131,7 +130,7 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: Any, async_add_en
             zonneplan_battery=config.get(CONF_ZONNEPLAN_BATTERY, DEFAULT_ZONNEPLAN_BATTERY),
             yearly_export_entity_id=config.get(CONF_YEARLY_EXPORT_ENTITY),
         )
-    ], True)
+    ])
 
 
 def _parse_datetime(val: Any) -> datetime | None:
@@ -143,10 +142,15 @@ def _parse_datetime(val: Any) -> datetime | None:
     return None
 
 
-class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
+class BatteryOptimizerSensor(SensorEntity):
     """Representation of the Battery Optimizer Sensor."""
 
     _attr_has_entity_name = True
+    # Updated by the forecast and at the start of every quarter, never by polling
+    _attr_should_poll = False
+    # The attributes are for dashboards only: the schedule alone is about 40 KB,
+    # more than the recorder's 16 KB limit. The action itself is still recorded.
+    _unrecorded_attributes = frozenset({MATCH_ALL})
     _warned_unknown_export_price = False
 
     def __init__(
@@ -214,8 +218,6 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
             "charge_multiplier_quantile": self._charge_multiplier_quantile,
             "discharge_multiplier_quantile": self._discharge_multiplier_quantile,
             "current_price_multiplier": 1.0,
-            "current_price_bonus": 0.0,
-            "current_solar_bonus_price": 0.0,
             "price_multiplier_quantiles": None,
         }
         self._attr_device_info = DeviceInfo(
@@ -233,12 +235,44 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         self.async_on_remove(
             async_track_state_change_event(self.hass, self._forecast_entity_id, self._handle_forecast_update)
         )
+        # The current slot, and with it the action, only changes on the quarter
+        self.async_on_remove(
+            async_track_time_change(self.hass, self._handle_quarter, minute=range(0, 60, 15), second=0)
+        )
         await self.async_update()
 
     @callback
-    def _handle_forecast_update(self, event: Any) -> None:
-        """Callback to force recalculation when forecast sensor changes."""
+    def _handle_forecast_update(self, event: Event[EventStateChangedData]) -> None:
+        """Recalculate when the forecast itself changes, not only the current price."""
+        old_state, new_state = event.data["old_state"], event.data["new_state"]
+        if (
+            old_state is not None
+            and new_state is not None
+            and old_state.attributes.get("forecast") == new_state.attributes.get("forecast")
+        ):
+            return
         self.async_schedule_update_ha_state(force_refresh=True)
+
+    @callback
+    def _handle_quarter(self, now: datetime) -> None:
+        """Move to the slot that starts now."""
+        self.async_schedule_update_ha_state(force_refresh=True)
+
+    async def async_get_schedule(self) -> dict[str, Any]:
+        """Return the schedule as the response of the get_schedule action."""
+        return {
+            "action": self._attr_native_value,
+            "intervals": self._attr_extra_state_attributes["intervals"],
+            "schedule": [
+                {
+                    **item,
+                    "datetime": item["datetime"].isoformat()
+                    if isinstance(item["datetime"], datetime)
+                    else item["datetime"],
+                }
+                for item in self._attr_extra_state_attributes["schedule"]
+            ],
+        }
 
     def _convert_price(self, price_int: int) -> float:
         """
@@ -313,7 +347,7 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         weight = idx - low
         return round((1.0 - weight) * sorted_multipliers[low] + weight * sorted_multipliers[high], 2)
 
-    def _calculate_action_schedule(self, forecast_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _calculate_action_schedule(self, forecast_data: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         """Main logic to segment and determine the optimal action schedule."""
         if not forecast_data:
             return []
@@ -632,14 +666,21 @@ class BatteryOptimizerSensor(SensorEntity, RestoreEntity):
         state = self.hass.states.get(self._forecast_entity_id)
 
         if not state or "forecast" not in state.attributes:
-            LOGGER.warning("Forecast entity %s or its forecast attribute not found", self._forecast_entity_id)
-            return
+            LOGGER.warning(
+                "Forecast entity %s or its forecast attribute not found; the action is Stop until it returns",
+                self._forecast_entity_id,
+            )
+            forecast = None
+        else:
+            forecast = state.attributes["forecast"]
 
-        schedule = self._calculate_action_schedule(state.attributes.get("forecast"))
+        schedule = self._calculate_action_schedule(forecast)
         self._attr_extra_state_attributes['schedule'] = schedule
+        if not schedule:
+            self._attr_extra_state_attributes['intervals'] = 0
 
-        if len(schedule) <= 0:
-            self._attr_native_value = ACTION_STOP
+        # Without a slot for this moment an earlier action must not keep running
+        self._attr_native_value = ACTION_STOP
 
         now = dt_util.now()
         interval_minutes = 60
