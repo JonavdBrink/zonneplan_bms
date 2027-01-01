@@ -18,8 +18,8 @@ Repository based on: [fsaris/home-assistant-zonneplan-one](https://github.com/fs
 
 ## 🚀 Features
 
-- **Optimal Action State**: Exposes a main sensor that dictates whether your battery should `Buy`, `Sell`, `Charge`, `Discharge`, or `Stop` in real-time.
-- **Self-Consumption Modes**: Introduces customizable `Charge` (saving solar during day) and `Discharge` (consuming battery for local loads) modes on idle slots based on price multiplier percentile thresholds.
+- **Optimal Action State**: Exposes a main sensor that dictates whether your battery should `Buy`, `Sell`, `Save`, `Consume`, or `Stop` in real-time.
+- **Self-Consumption Modes**: Introduces customizable `Save` (saving solar during day) and `Consume` (consuming battery for local loads) modes on idle slots based on price multiplier percentile thresholds.
 - **Native Quarterly (15-Minute) Support**: Built to dynamically detect and support both **hourly** (60-minute) and **quarter-hourly** (15-minute) price forecasts. It seamlessly scales your configuration settings (e.g. `charge_quarters` is adjusted dynamically depending on interval spacing) and evaluates state matches at exact interval resolutions.
 - **Intelligent Wave-Segmentation Algorithm**: Divides the forecast into localized price "waves" to detect multiple profitable cycles within a single day.
 - **Dynamic Energy Balancing**: WHSS and MPES constrain charge slots by profitable discharge slots by default. Optional **Greedy charge** allows extra grid charging for self-consumption.
@@ -80,8 +80,8 @@ During the integrations setup flow (or via **Configure**), you can customize the
 | **Fixed Solar Bonus** | `solar_bonus_fixed_c_kwh` | `2` | Fixed solar bonus added in cents/kWh around sunrise and sunset. Set to `0` to disable it. |
 | **Zonneplan Home Battery** | `zonneplan_battery` | `false` | Your battery is Zonneplan's own: export from it gets no solar bonus. |
 | **Yearly Export Sensor** | `yearly_export_entity` | – | Optional energy sensor with this calendar year's export, for the 7,500 kWh bonus limit. |
-| **Charge Quantile** | `charge_multiplier_quantile` | `50.0` | Percentile (0 to 100) of the price multiplier below which solar energy is saved to the battery (`Charge` action) during daytime. |
-| **Discharge Quantile** | `discharge_multiplier_quantile` | `75.0` | Percentile (0 to 100) of the price multiplier above which the battery is discharged for own consumption (`Discharge` action). Must be strictly higher than the Charge Quantile plus the Price Delta %. |
+| **Charge Quantile** | `charge_multiplier_quantile` | `50.0` | Percentile (0 to 100) of the price multiplier below which solar energy is saved to the battery (`Save` action) during daytime. |
+| **Discharge Quantile** | `discharge_multiplier_quantile` | `75.0` | Percentile (0 to 100) of the price multiplier above which the battery is discharged for own consumption (`Consume` action). Must be strictly higher than the Charge Quantile plus the Price Delta %. |
 
 *Note: If you are upgrading from an older version, your existing `charge_hours` and `discharge_hours` settings are automatically converted to quarters (`hours * 4`) for seamless backwards compatibility.*
 
@@ -122,11 +122,14 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
 ### State
 - **`Buy`**: Battery should be charging from the grid (dynamic pricing arbitrage).
 - **`Sell`**: Battery should be exporting / feeding into the grid (dynamic pricing arbitrage).
-- **`Charge`**: Battery should be charging from own solar / saving solar (self-consumption).
-- **`Discharge`**: Battery should be powering the home / consuming battery (self-consumption).
-- **`Stop`**: Battery should stand by (idle).
+- **`Save`**: Battery should be charging from own solar / saving solar (self-consumption).
+- **`Consume`**: Battery should be powering the home / consuming battery (self-consumption).
+- **`Stop`**: Battery should stand by (idle). Also used when the forecast is unavailable or has no slot for the current time.
 
 ### Attributes
+
+Attributes are live only: dashboards and templates can read them, but they are not stored in the database. The state itself is. See [Keeping the Home Assistant database small](docs/recorder.md) for how to keep the history of one value, and for finding and cleaning up whatever else fills your database.
+
 - **`intervals`**: The number of profitable arbitrage intervals/cycles currently scheduled.
 - **`min_profit_required_eur_kwh`**: The configured minimum profit threshold, converted to €/kWh (e.g., `0.06`).
 - **`charge_quarters`**: Configured maximum charging duration in quarters.
@@ -162,8 +165,25 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
   - **`sell_price_eur_kwh`**: What exporting pays in this slot (€/kWh), including the solar bonus.
   - **`price_bonus_eur_kwh`**: The solar bonus included in the sell price (€/kWh), `0` outside daylight.
   - **`price_multiplier`**: Calculated price multiplier value relative to the interval's minimum.
-  - **`action`**: The recommended battery action (`Buy`, `Sell`, `Charge`, `Discharge`, or `Stop`).
+  - **`action`**: The recommended battery action (`Buy`, `Sell`, `Save`, `Consume`, or `Stop`).
   - **`interval_id`**: The ID of the assigned chronological interval/cycle (`-1` for unassigned / gaps).
+
+### Action: `zonneplan_peakdetect.get_schedule`
+
+Returns the current `action`, the number of `intervals` and the full `schedule`, for use in scripts and automations:
+
+```yaml
+action: zonneplan_peakdetect.get_schedule
+target:
+  entity_id: sensor.battery_optimizer_action
+response_variable: result
+```
+
+The schedule is then in `result['sensor.battery_optimizer_action'].schedule`.
+
+### Diagnostics
+
+Download the settings and the current schedule from the integration's page under **Settings → Devices & Services**, and attach the file when you report a problem.
 
 ---
 
@@ -210,7 +230,7 @@ The integration registers a single sensor, `sensor.battery_optimizer_action` (En
 <details>
   <summary><b>Click to expand Plotly Graph Configuration</b></summary>
 
-You can visualize your current and upcoming BESS action schedule (with `Buy`, `Sell`, `Stop`, `Charge`, and `Discharge` states color-coded beautifully) over a rolling 36-hour window using the popular [Lovelace Plotly Graph Card](https://github.com/dbuezas/lovelace-plotly-graph-card).
+You can visualize your current and upcoming BESS action schedule (with `Buy`, `Sell`, `Stop`, `Save`, and `Consume` states color-coded beautifully) over a rolling 36-hour window using the popular [Lovelace Plotly Graph Card](https://github.com/dbuezas/lovelace-plotly-graph-card).
 
 Add the following custom card configuration to your Home Assistant dashboard:
 
@@ -456,6 +476,7 @@ description: "Automatically charge, discharge, save solar, or idle the home batt
 trigger:
   - platform: state
     entity_id: sensor.battery_optimizer_action
+    to: null # Only when the action changes, not when an attribute does
 condition: []
 action:
   - choose:
@@ -489,7 +510,7 @@ action:
       - conditions:
           - condition: state
             entity_id: sensor.battery_optimizer_action
-            state: "Charge"
+            state: "Save"
         sequence:
           - service: select.select_option
             target:
@@ -500,7 +521,7 @@ action:
       - conditions:
           - condition: state
             entity_id: sensor.battery_optimizer_action
-            state: "Discharge"
+            state: "Consume"
         sequence:
           - service: select.select_option
             target:

@@ -68,5 +68,11 @@
         "block": "Blokgebaseerde Partitionering"
       }
     }
+  },
+  "services": {
+    "get_schedule": {
+      "name": "Schema ophalen",
+      "description": "Geeft de geplande actie en prijzen voor elk tijdslot van de prognose."
+    }
   }
 }
