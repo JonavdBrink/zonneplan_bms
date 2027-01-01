@@ -144,7 +144,9 @@ New history waits in memory while the repack runs, and history graphs may be slo
 
 Home Assistant already purges every night and repacks once a month by default, so this is normally a one-time job.
 
-## 4. What changed in this integration
+## 4. What changed in 2027.1.0
+
+For automations, also see [Upgrading to 2027.1.0](../README.md#-upgrading-to-202710) in the README.
 
 | Change | What to do |
 | :--- | :--- |

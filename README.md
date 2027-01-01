@@ -225,6 +225,26 @@ Download the settings and the current schedule from the integration's page under
 
 ---
 
+## 🔄 Upgrading to 2027.1.0
+
+Your settings, the sensor's name and its states stay the same. Dashboards and templates that read the current attributes keep working. Check these points:
+
+- **Automations copied from the old README example:** replace `Charge` with `Save` and `Discharge` with `Consume`. The sensor never had the old two states, so those steps never ran.
+- **Automations that act on `Stop`:** the sensor now also goes to `Stop` when the price forecast is lost, even briefly. To ignore short interruptions, add `for` to the trigger. This delays your reaction to every `Stop`, including planned ones:
+
+  ```yaml
+  triggers:
+    - trigger: state
+      entity_id: sensor.battery_optimizer_action
+      to: "Stop"
+      for: "00:05:00"
+  ```
+
+- **Removed attributes:** `current_price_bonus` and `current_solar_bonus_price` were always `0`. Use `price_bonus_eur_kwh` of the current slot in `schedule`; see the [example](docs/recorder.md#4-what-changed-in-202710).
+- **Graphs of an attribute's history:** this history is no longer stored. A [template sensor](docs/recorder.md#4-what-changed-in-202710) can keep the history of one value.
+
+---
+
 ## 📈 Lovelace Plotly Graph Visualization
 
 <details>
